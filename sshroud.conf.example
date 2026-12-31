@@ -28,3 +28,7 @@ SSHROUD_ARCHIVE_NAME=docker.tar.gz.gpg
 # Optional extra options passed to ssh and scp (space-separated).
 # Example: SSHROUD_SSH_OPTS="-i ~/.ssh/id_ed25519"
 # SSHROUD_SSH_OPTS=
+
+# Set to 1 to run remote tar/rm/mv with sudo by default (useful for root-owned
+# Docker volumes). The encrypted archive remains owned by the SSH user.
+# SSHROUD_SUDO=1

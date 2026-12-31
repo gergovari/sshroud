@@ -9,10 +9,10 @@ usage() {
     cat <<EOF
 Usage:
   ./${SCRIPT_NAME} setup    [<ssh user>@<domain>] [-p <port>]
-  ./${SCRIPT_NAME} backup   [<ssh user>@<domain>] [-p <port>] [--force] [--keep]
+  ./${SCRIPT_NAME} backup   [<ssh user>@<domain>] [-p <port>] [--sudo] [--force] [--keep]
   ./${SCRIPT_NAME} download [<ssh user>@<domain>] [-p <port>]
   ./${SCRIPT_NAME} upload   [<ssh user>@<domain>] [-p <port>]
-  ./${SCRIPT_NAME} restore  [<ssh user>@<domain>] [-p <port>] [--force] [--delete-archive]
+  ./${SCRIPT_NAME} restore  [<ssh user>@<domain>] [-p <port>] [--sudo] [--force] [--delete-archive]
 
 Commands:
   setup     Install required remote dependencies (gpg, tar, gzip) over SSH.
@@ -25,6 +25,8 @@ Commands:
 
 Options:
   -p, --port <port>   SSH port (default: 22 or \$SSHROUD_SSH_PORT)
+  --sudo              Use sudo on the server for tar/rm/mv (keeps archive owned
+                      by <ssh user> so scp download/upload still work)
   --force             Overwrite existing archive (backup) or folder (restore)
   --keep              Keep the source folder after backup (do not delete)
   --delete-archive    Delete the encrypted archive after a successful restore
@@ -38,14 +40,16 @@ Environment configuration:
   CLI arguments always override environment variables.
 
   Supported env vars:
-    SSHROUD_SSH_TARGET    <user>@<domain> or SSH config alias
-    SSHROUD_SSH_USER      User (used with SSHROUD_SSH_HOST if TARGET is unset)
-    SSHROUD_SSH_HOST      Host (used with SSHROUD_SSH_USER if TARGET is unset)
-    SSHROUD_SSH_PORT      SSH port (default: 22)
-    SSHROUD_REMOTE_DIR    Remote folder path (default: /home/<user>/docker)
-    SSHROUD_ARCHIVE_NAME  Archive filename (default: docker.tar.gz.gpg)
-    SSHROUD_SSH_OPTS      Extra flags passed to ssh and scp
-    SSHROUD_PASSPHRASE    Optional passphrase for non-interactive use
+    SSHROUD_SSH_TARGET     <user>@<domain> or SSH config alias
+    SSHROUD_SSH_USER       User (used with SSHROUD_SSH_HOST if TARGET is unset)
+    SSHROUD_SSH_HOST       Host (used with SSHROUD_SSH_USER if TARGET is unset)
+    SSHROUD_SSH_PORT       SSH port (default: 22)
+    SSHROUD_REMOTE_DIR     Remote folder path (default: /home/<user>/docker)
+    SSHROUD_ARCHIVE_NAME   Archive filename (default: docker.tar.gz.gpg)
+    SSHROUD_SSH_OPTS       Extra flags passed to ssh and scp
+    SSHROUD_SUDO           Set to 1/true/yes to enable --sudo by default
+    SSHROUD_PASSPHRASE     Optional passphrase for non-interactive use
+    SSHROUD_SUDO_PASSWORD  Optional sudo password for non-interactive use
 EOF
 }
 
@@ -86,6 +90,39 @@ read_passphrase() {
     PASSPHRASE="$p1"
 }
 
+SUDO_PASSWORD=""
+
+read_sudo_password() {
+    SUDO_PASSWORD=""
+    if [[ "$FLAG_SUDO" != "1" ]]; then
+        return 0
+    fi
+
+    if [[ -n "${SSHROUD_SUDO_PASSWORD:-}" ]]; then
+        SUDO_PASSWORD="$SSHROUD_SUDO_PASSWORD"
+        return 0
+    fi
+
+    if "${SSH_CMD[@]}" "sudo -n true 2>/dev/null"; then
+        return 0
+    fi
+
+    if [[ ! -r /dev/tty ]]; then
+        die "no interactive TTY available for sudo; set SSHROUD_SUDO_PASSWORD for non-interactive use"
+    fi
+
+    local sp
+    printf '[sudo] password for %s: ' "$TARGET" >/dev/tty
+    IFS= read -r -s sp </dev/tty
+    printf '\n' >/dev/tty
+
+    if [[ -z "$sp" ]]; then
+        die "sudo password cannot be empty"
+    fi
+
+    SUDO_PASSWORD="$sp"
+}
+
 if [[ $# -lt 1 ]]; then
     usage >&2
     exit 1
@@ -110,6 +147,10 @@ esac
 
 CLI_TARGET=""
 CLI_PORT=""
+FLAG_SUDO=0
+case "${SSHROUD_SUDO:-}" in
+    1|true|TRUE|yes|YES) FLAG_SUDO=1 ;;
+esac
 FLAG_FORCE=0
 FLAG_KEEP=0
 FLAG_DELETE_ARCHIVE=0
@@ -127,6 +168,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --port=*)
             CLI_PORT="${1#--port=}"
+            shift
+            ;;
+        --sudo)
+            FLAG_SUDO=1
             shift
             ;;
         --force)
@@ -218,6 +263,7 @@ SCP_CMD=("$SCP_BIN" -P "$PORT" "${SSH_OPTS[@]}")
 
 cmd_backup() {
     read_passphrase "backup"
+    read_sudo_password
 
     local q_dir q_archive remote_script q_script
     printf -v q_dir '%q' "$REMOTE_DIR"
@@ -227,12 +273,18 @@ cmd_backup() {
 set -euo pipefail
 umask 077
 
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
 remote_dir="$1"
 remote_archive="$2"
 force="$3"
 keep="$4"
+use_sudo="$5"
 
 IFS= read -r pass || { echo "remote error: failed to read passphrase" >&2; exit 1; }
+IFS= read -r sudo_pass || sudo_pass=""
 if [[ -z "$pass" ]]; then
     echo "remote error: empty passphrase" >&2
     exit 1
@@ -241,13 +293,49 @@ fi
 command -v tar >/dev/null 2>&1 || { echo "remote error: tar is required (run './sshroud.sh setup' to install remote dependencies)" >&2; exit 1; }
 command -v gpg >/dev/null 2>&1 || { echo "remote error: gpg is required (run './sshroud.sh setup' to install remote dependencies)" >&2; exit 1; }
 
-if [[ ! -d "$remote_dir" ]]; then
+sudo_used_pass=0
+sudo_auth() {
+    [[ "$use_sudo" == "1" ]] || return 0
+    command -v sudo >/dev/null 2>&1 || { echo "remote error: sudo is required for --sudo" >&2; exit 1; }
+    if sudo -n true 2>/dev/null; then
+        return 0
+    fi
+    if [[ -n "$sudo_pass" ]]; then
+        if ! printf '%s\n' "$sudo_pass" | sudo -S -p '' -v 2>/dev/null; then
+            echo "remote error: sudo authentication failed" >&2
+            exit 1
+        fi
+        sudo_used_pass=1
+        return 0
+    fi
+    echo "remote error: sudo requires a password" >&2
+    exit 1
+}
+
+run_priv() {
+    if [[ "$use_sudo" == "1" ]]; then
+        sudo -n "$@"
+    else
+        "$@"
+    fi
+}
+
+sudo_auth
+
+if ! run_priv test -d "$remote_dir"; then
     echo "remote error: source directory does not exist: $remote_dir" >&2
     exit 1
 fi
 
 # Resolve paths for safety checks before ever deleting remote_dir
-abs_dir="$(cd -- "$remote_dir" && pwd -P)"
+if [[ "$remote_dir" == /* ]]; then
+    abs_dir="${remote_dir%/}"
+else
+    abs_dir="${HOME%/}/${remote_dir%/}"
+fi
+if [[ "$use_sudo" != "1" ]]; then
+    abs_dir="$(cd -- "$remote_dir" && pwd -P)"
+fi
 abs_home="$(cd -- "$HOME" && pwd -P)"
 if [[ -z "$abs_dir" || "$abs_dir" == "/" || "$abs_dir" == "$abs_home" ]]; then
     echo "remote error: refusing to operate on unsafe directory: $abs_dir" >&2
@@ -275,11 +363,14 @@ export GNUPGHOME="$tmp_gnupghome"
 cleanup() {
     gpgconf --kill gpg-agent >/dev/null 2>&1 || true
     rm -rf -- "$tmp_gnupghome" "$tmp_archive"
+    if [[ "$sudo_used_pass" == "1" ]]; then
+        sudo -k >/dev/null 2>&1 || true
+    fi
 }
 trap cleanup EXIT
 
 echo "Archiving and encrypting ${abs_dir} -> ${archive_path} ..."
-tar -czf - -C "$parent_dir" -- "$base_name" | \
+run_priv tar -czf - -C "$parent_dir" -- "$base_name" | \
     gpg --batch --yes \
         --pinentry-mode loopback \
         --no-symkey-cache \
@@ -307,8 +398,9 @@ echo "Verified encrypted archive saved at ${archive_path}"
 if [[ "$keep" == "1" ]]; then
     echo "Keeping source directory (--keep): ${abs_dir}"
 else
+    sudo_auth
     echo "Deleting source directory: ${abs_dir}"
-    if ! rm -rf -- "$abs_dir"; then
+    if ! run_priv rm -rf -- "$abs_dir"; then
         echo "remote error: failed to fully delete ${abs_dir} (encrypted archive IS saved and verified at ${archive_path})" >&2
         exit 1
     fi
@@ -317,8 +409,8 @@ fi
 REMOTE_EOF
 
     printf -v q_script '%q' "$remote_script"
-    printf '%s\n' "$PASSPHRASE" | "${SSH_CMD[@]}" \
-        "bash -c ${q_script} _ ${q_dir} ${q_archive} ${FLAG_FORCE} ${FLAG_KEEP}"
+    printf '%s\n%s\n' "$PASSPHRASE" "$SUDO_PASSWORD" | "${SSH_CMD[@]}" \
+        "bash -c ${q_script} _ ${q_dir} ${q_archive} ${FLAG_FORCE} ${FLAG_KEEP} ${FLAG_SUDO}"
 }
 
 cmd_download() {
@@ -329,12 +421,15 @@ cmd_download() {
         rm -f -- "$local_tmp"
     }
     trap cleanup_download EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
 
     printf 'Downloading %s:%s -> %s ...\n' "$TARGET" "$REMOTE_ARCHIVE" "$local_dest"
     "${SCP_CMD[@]}" "${TARGET}:${REMOTE_ARCHIVE}" "$local_tmp"
     chmod 600 "$local_tmp"
     mv -f -- "$local_tmp" "$local_dest"
-    trap - EXIT
+    trap - EXIT INT TERM HUP
     printf 'Download complete: %s\n' "$local_dest"
 }
 
@@ -345,23 +440,32 @@ cmd_upload() {
     fi
 
     local remote_tmp="${REMOTE_ARCHIVE}.tmp.$$"
-    printf 'Uploading %s -> %s:%s ...\n' "$local_src" "$TARGET" "$REMOTE_ARCHIVE"
-    if ! "${SCP_CMD[@]}" "$local_src" "${TARGET}:${remote_tmp}"; then
-        local q_rtmp
-        printf -v q_rtmp '%q' "$remote_tmp"
-        "${SSH_CMD[@]}" "rm -f -- ${q_rtmp}" >/dev/null 2>&1 || true
-        die "upload failed"
-    fi
-
     local q_rtmp q_rarch
     printf -v q_rtmp '%q' "$remote_tmp"
     printf -v q_rarch '%q' "$REMOTE_ARCHIVE"
+
+    cleanup_upload() {
+        "${SSH_CMD[@]}" "rm -f -- ${q_rtmp}" >/dev/null 2>&1 || true
+    }
+    trap 'cleanup_upload; exit 130' INT
+    trap 'cleanup_upload; exit 143' TERM
+    trap 'cleanup_upload; exit 129' HUP
+
+    printf 'Uploading %s -> %s:%s ...\n' "$local_src" "$TARGET" "$REMOTE_ARCHIVE"
+    if ! "${SCP_CMD[@]}" "$local_src" "${TARGET}:${remote_tmp}"; then
+        cleanup_upload
+        trap - INT TERM HUP
+        die "upload failed"
+    fi
+
     "${SSH_CMD[@]}" "chmod 600 -- ${q_rtmp} && mv -f -- ${q_rtmp} ${q_rarch}"
+    trap - INT TERM HUP
     printf 'Upload complete: %s:%s\n' "$TARGET" "$REMOTE_ARCHIVE"
 }
 
 cmd_restore() {
     read_passphrase "restore"
+    read_sudo_password
 
     local q_dir q_archive remote_script q_script
     printf -v q_dir '%q' "$REMOTE_DIR"
@@ -371,12 +475,18 @@ cmd_restore() {
 set -euo pipefail
 umask 077
 
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
 remote_dir="$1"
 remote_archive="$2"
 force="$3"
 delete_archive="$4"
+use_sudo="$5"
 
 IFS= read -r pass || { echo "remote error: failed to read passphrase" >&2; exit 1; }
+IFS= read -r sudo_pass || sudo_pass=""
 if [[ -z "$pass" ]]; then
     echo "remote error: empty passphrase" >&2
     exit 1
@@ -384,6 +494,35 @@ fi
 
 command -v tar >/dev/null 2>&1 || { echo "remote error: tar is required (run './sshroud.sh setup' to install remote dependencies)" >&2; exit 1; }
 command -v gpg >/dev/null 2>&1 || { echo "remote error: gpg is required (run './sshroud.sh setup' to install remote dependencies)" >&2; exit 1; }
+
+sudo_used_pass=0
+sudo_auth() {
+    [[ "$use_sudo" == "1" ]] || return 0
+    command -v sudo >/dev/null 2>&1 || { echo "remote error: sudo is required for --sudo" >&2; exit 1; }
+    if sudo -n true 2>/dev/null; then
+        return 0
+    fi
+    if [[ -n "$sudo_pass" ]]; then
+        if ! printf '%s\n' "$sudo_pass" | sudo -S -p '' -v 2>/dev/null; then
+            echo "remote error: sudo authentication failed" >&2
+            exit 1
+        fi
+        sudo_used_pass=1
+        return 0
+    fi
+    echo "remote error: sudo requires a password" >&2
+    exit 1
+}
+
+run_priv() {
+    if [[ "$use_sudo" == "1" ]]; then
+        sudo -n "$@"
+    else
+        "$@"
+    fi
+}
+
+sudo_auth
 
 # Resolve target path relative to $HOME when not absolute
 if [[ "$remote_dir" == /* ]]; then
@@ -406,7 +545,7 @@ if [[ ! -f "$archive_path" ]]; then
     exit 1
 fi
 
-if [[ -e "$target_dir" && "$force" != "1" ]]; then
+if run_priv test -e "$target_dir" && [[ "$force" != "1" ]]; then
     echo "remote error: target already exists: $target_dir (use --force to overwrite)" >&2
     exit 1
 fi
@@ -417,7 +556,7 @@ if [[ -z "$target_dir" || "$target_dir" == "/" || "$target_dir" == "$abs_home" ]
     exit 1
 fi
 
-mkdir -p -- "$parent_dir"
+run_priv mkdir -p -- "$parent_dir"
 
 tmp_gnupghome="$(mktemp -d)"
 tmp_stage="$(mktemp -d "${parent_dir}/.sshroud-restore.XXXXXX")"
@@ -425,7 +564,15 @@ export GNUPGHOME="$tmp_gnupghome"
 
 cleanup() {
     gpgconf --kill gpg-agent >/dev/null 2>&1 || true
-    rm -rf -- "$tmp_gnupghome" "$tmp_stage"
+    rm -rf -- "$tmp_gnupghome"
+    if [[ "$use_sudo" == "1" ]]; then
+        sudo -n rm -rf -- "$tmp_stage" >/dev/null 2>&1 || rm -rf -- "$tmp_stage"
+    else
+        rm -rf -- "$tmp_stage"
+    fi
+    if [[ "$sudo_used_pass" == "1" ]]; then
+        sudo -k >/dev/null 2>&1 || true
+    fi
 }
 trap cleanup EXIT
 
@@ -435,19 +582,20 @@ gpg --batch --yes \
     --no-symkey-cache \
     --passphrase-fd 3 \
     --decrypt "$archive_path" \
-    3< <(printf '%s\n' "$pass") | tar -xzf - -C "$tmp_stage"
+    3< <(printf '%s\n' "$pass") | run_priv tar -xzpf - -C "$tmp_stage"
 
-if [[ ! -d "${tmp_stage}/${base_name}" ]]; then
+if ! run_priv test -d "${tmp_stage}/${base_name}"; then
     echo "remote error: expected directory '${base_name}' inside archive" >&2
     exit 1
 fi
 
-if [[ -e "$target_dir" ]]; then
+sudo_auth
+if run_priv test -e "$target_dir"; then
     echo "Removing existing directory (--force): ${target_dir}"
-    rm -rf -- "$target_dir"
+    run_priv rm -rf -- "$target_dir"
 fi
 
-mv -- "${tmp_stage}/${base_name}" "$target_dir"
+run_priv mv -- "${tmp_stage}/${base_name}" "$target_dir"
 echo "Restore complete: ${target_dir}"
 
 if [[ "$delete_archive" == "1" ]]; then
@@ -457,8 +605,8 @@ fi
 REMOTE_EOF
 
     printf -v q_script '%q' "$remote_script"
-    printf '%s\n' "$PASSPHRASE" | "${SSH_CMD[@]}" \
-        "bash -c ${q_script} _ ${q_dir} ${q_archive} ${FLAG_FORCE} ${FLAG_DELETE_ARCHIVE}"
+    printf '%s\n%s\n' "$PASSPHRASE" "$SUDO_PASSWORD" | "${SSH_CMD[@]}" \
+        "bash -c ${q_script} _ ${q_dir} ${q_archive} ${FLAG_FORCE} ${FLAG_DELETE_ARCHIVE} ${FLAG_SUDO}"
 }
 
 cmd_setup() {

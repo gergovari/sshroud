@@ -72,6 +72,7 @@ _sshroud_env_load() {
             SSHROUD_REMOTE_DIR)   export SSHROUD_REMOTE_DIR="$_ve_val" ;;
             SSHROUD_ARCHIVE_NAME) export SSHROUD_ARCHIVE_NAME="$_ve_val" ;;
             SSHROUD_SSH_OPTS)     export SSHROUD_SSH_OPTS="$_ve_val" ;;
+            SSHROUD_SUDO)         export SSHROUD_SUDO="$_ve_val" ;;
             *)
                 printf 'sshroud-env: ignoring unknown key in %s: %s\n' "$_ve_config" "$_ve_key" >&2
                 ;;

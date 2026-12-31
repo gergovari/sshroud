@@ -48,6 +48,7 @@ CLI arguments always override environment variables.
 | Flag | Description |
 | --- | --- |
 | `-p, --port <port>` | SSH port (default: `22` or `$SSHROUD_SSH_PORT`) |
+| `--sudo` | Run remote `tar`/`rm`/`mv` with `sudo` (archive stays owned by `<ssh user>`); or set `SSHROUD_SUDO=1` |
 | `--force` | Overwrite existing archive (`backup`) or directory (`restore`) |
 | `--keep` | Keep the remote source folder after `backup` |
 | `--delete-archive` | Delete the remote archive after a successful `restore` |
@@ -61,6 +62,13 @@ CLI arguments always override environment variables.
 - **Safe restore:** `restore` decrypts and extracts into a temporary staging directory before replacing an existing folder (with `--force`), so a wrong passphrase never causes data loss.
 - **Restrictive permissions:** Encrypted archives are written with `umask 077` and `chmod 600`.
 - **Safe config loading:** `sshroud-env.sh` parses allowlisted `SSHROUD_*` `KEY=VALUE` pairs without executing arbitrary shell code from `sshroud.conf`.
+
+## Interruptions (`Ctrl+C`)
+
+All commands install `INT`/`TERM`/`HUP` cleanup traps:
+- During **`backup`**, pressing `Ctrl+C` while archiving or verifying deletes the temp archive and temp `GNUPGHOME` without touching your source folder or existing archive. Only avoid interrupting during the final `rm -rf` step (if you do, the verified encrypted archive is already saved, and you can finish removing the leftover folder or re-run with `--force`).
+- During **`download`** / **`upload`**, partial `.tmp.<pid>` files are deleted and the existing archive is untouched.
+- During **`restore`**, pressing `Ctrl+C` while decrypting/extracting removes the staging directory without touching any existing folder or the archive.
 
 ## Testing
 

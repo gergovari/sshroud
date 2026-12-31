@@ -229,4 +229,47 @@ grep -q "apt-get update" "$SETUP_LOG" || fail "apt-get update was not called"
 grep -q "apt-get install -y gnupg tar gzip" "$SETUP_LOG" || fail "apt-get install -y gnupg tar gzip was not called"
 pass "setup installs missing gpg via apt-get"
 
+echo "=== 14. Test --sudo backup and restore ==="
+SUDO_LOG="${TMP_ROOT}/sudo_calls.log"
+: > "$SUDO_LOG"
+cat > "${MOCK_BIN}/sudo" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "-n" ]]; then
+    shift
+    if [[ "\${1:-}" == "true" ]]; then
+        exit 0
+    fi
+    printf 'sudo %s\n' "\$*" >> "${SUDO_LOG}"
+    exec "\$@"
+elif [[ "\${1:-}" == "-k" ]]; then
+    exit 0
+fi
+exec "\$@"
+EOF
+chmod +x "${MOCK_BIN}/sudo"
+
+# Also verify SSHROUD_SUDO=1 loads via sshroud-env.sh
+SUDO_CONF="${TMP_ROOT}/sshroud-sudo.conf"
+cat > "$SUDO_CONF" <<EOF
+SSHROUD_SSH_TARGET=testuser@example.test
+SSHROUD_SSH_PORT=2222
+SSHROUD_SUDO=1
+EOF
+# shellcheck source=/dev/null
+. "$SSHROUD_ENV_SH" "$SUDO_CONF"
+assert_eq "$SSHROUD_SUDO" "1" "SSHROUD_SUDO loaded"
+
+"$SSHROUD_SH" backup --sudo
+[[ -f "${REMOTE_HOME}/docker.tar.gz.gpg" ]] || fail "sudo backup archive missing"
+[[ ! -e "${REMOTE_HOME}/docker" ]] || fail "sudo backup did not delete source"
+grep -q "sudo tar -czf -" "$SUDO_LOG" || fail "sudo was not used for tar on backup"
+grep -q "sudo rm -rf --" "$SUDO_LOG" || fail "sudo was not used for rm -rf on backup"
+
+"$SSHROUD_SH" restore --sudo
+[[ -d "${REMOTE_HOME}/docker" ]] || fail "sudo restore dir missing"
+grep -q "sudo tar -xzpf -" "$SUDO_LOG" || fail "sudo was not used for tar on restore"
+grep -q "sudo mv --" "$SUDO_LOG" || fail "sudo was not used for mv on restore"
+pass "--sudo backup and restore invoked sudo and kept archive accessible"
+
 echo "ALL TESTS PASSED"
