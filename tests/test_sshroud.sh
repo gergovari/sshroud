@@ -23,6 +23,7 @@ port=""
 target=""
 while [[ \$# -gt 0 ]]; do
     case "\$1" in
+        -t) shift ;;
         -p) port="\$2"; shift 2 ;;
         -i) shift 2 ;;
         *)
@@ -179,5 +180,53 @@ echo "=== 11. Test restore --force --delete-archive ==="
 [[ -d "${REMOTE_HOME}/docker" ]] || fail "docker dir missing after --force restore"
 [[ ! -e "${REMOTE_HOME}/docker.tar.gz.gpg" ]] || fail "archive not deleted with --delete-archive"
 pass "restore --force --delete-archive succeeded"
+
+echo "=== 12. Test setup when dependencies are already installed ==="
+setup_out="$("$SSHROUD_SH" setup)"
+[[ "$setup_out" == *"already installed"* ]] || fail "expected already installed message, got: $setup_out"
+pass "setup detects existing dependencies"
+
+echo "=== 13. Test setup installs missing gpg via apt-get ==="
+SETUP_BIN="${TMP_ROOT}/setup_bin"
+SETUP_LOG="${TMP_ROOT}/setup_calls.log"
+mkdir -p "$SETUP_BIN"
+: > "$SETUP_LOG"
+
+ln -s "$(command -v bash)" "${SETUP_BIN}/bash"
+ln -s "$(command -v basename)" "${SETUP_BIN}/basename"
+ln -s "$(command -v chmod)" "${SETUP_BIN}/chmod"
+ln -s "$(command -v id)" "${SETUP_BIN}/id"
+ln -s "$(command -v tar)" "${SETUP_BIN}/tar"
+ln -s "$(command -v gzip)" "${SETUP_BIN}/gzip"
+ln -s "${MOCK_BIN}/ssh" "${SETUP_BIN}/ssh"
+
+cat > "${SETUP_BIN}/sudo" <<'EOF'
+#!/usr/bin/env bash
+exec "$@"
+EOF
+chmod +x "${SETUP_BIN}/sudo"
+
+cat > "${SETUP_BIN}/env" <<'EOF'
+#!/usr/bin/env bash
+exec /usr/bin/env "$@"
+EOF
+chmod +x "${SETUP_BIN}/env"
+
+cat > "${SETUP_BIN}/apt-get" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'apt-get %s\n' "\$*" >> "${SETUP_LOG}"
+if [[ "\${1:-}" == "install" ]]; then
+    printf '#!/usr/bin/env bash\nexit 0\n' > "${SETUP_BIN}/gpg"
+    chmod +x "${SETUP_BIN}/gpg"
+fi
+EOF
+chmod +x "${SETUP_BIN}/apt-get"
+
+setup_missing_out="$(PATH="${SETUP_BIN}" "$SSHROUD_SH" setup)"
+[[ "$setup_missing_out" == *"Remote setup complete."* ]] || fail "expected Remote setup complete., got: $setup_missing_out"
+grep -q "apt-get update" "$SETUP_LOG" || fail "apt-get update was not called"
+grep -q "apt-get install -y gnupg tar gzip" "$SETUP_LOG" || fail "apt-get install -y gnupg tar gzip was not called"
+pass "setup installs missing gpg via apt-get"
 
 echo "ALL TESTS PASSED"

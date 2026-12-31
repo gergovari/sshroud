@@ -17,6 +17,7 @@ By default:
 ### With CLI arguments
 
 ```bash
+./sshroud.sh setup <ssh user>@<domain> -p <port>
 ./sshroud.sh backup <ssh user>@<domain> -p <port>
 ./sshroud.sh download <ssh user>@<domain> -p <port>
 ./sshroud.sh upload <ssh user>@<domain> -p <port>
@@ -31,11 +32,14 @@ cp sshroud.conf.example sshroud.conf
 
 . ./sshroud-env.sh
 
+./sshroud.sh setup
 ./sshroud.sh backup
 ./sshroud.sh download
 ./sshroud.sh upload
 ./sshroud.sh restore
 ```
+
+`setup` checks for `tar`, `gzip`, and `gpg` on the server and installs any missing packages using the detected package manager (`apt-get`, `dnf`, `yum`, `apk`, `pacman`, or `zypper`).
 
 CLI arguments always override environment variables.
 

@@ -8,12 +8,14 @@ SCP_BIN="${SCP_BIN:-scp}"
 usage() {
     cat <<EOF
 Usage:
+  ./${SCRIPT_NAME} setup    [<ssh user>@<domain>] [-p <port>]
   ./${SCRIPT_NAME} backup   [<ssh user>@<domain>] [-p <port>] [--force] [--keep]
   ./${SCRIPT_NAME} download [<ssh user>@<domain>] [-p <port>]
   ./${SCRIPT_NAME} upload   [<ssh user>@<domain>] [-p <port>]
   ./${SCRIPT_NAME} restore  [<ssh user>@<domain>] [-p <port>] [--force] [--delete-archive]
 
 Commands:
+  setup     Install required remote dependencies (gpg, tar, gzip) over SSH.
   backup    Compress and AES-256 encrypt the remote folder on the server, verify
             the archive, store it next to the folder, and delete the folder.
   download  Download the encrypted archive to the current directory (\$PWD).
@@ -97,7 +99,7 @@ case "$COMMAND" in
         usage
         exit 0
         ;;
-    backup|download|upload|restore)
+    setup|backup|download|upload|restore)
         ;;
     *)
         printf 'error: unknown command: %s\n\n' "$COMMAND" >&2
@@ -236,8 +238,8 @@ if [[ -z "$pass" ]]; then
     exit 1
 fi
 
-command -v tar >/dev/null 2>&1 || { echo "remote error: tar is required" >&2; exit 1; }
-command -v gpg >/dev/null 2>&1 || { echo "remote error: gpg is required" >&2; exit 1; }
+command -v tar >/dev/null 2>&1 || { echo "remote error: tar is required (run './sshroud.sh setup' to install remote dependencies)" >&2; exit 1; }
+command -v gpg >/dev/null 2>&1 || { echo "remote error: gpg is required (run './sshroud.sh setup' to install remote dependencies)" >&2; exit 1; }
 
 if [[ ! -d "$remote_dir" ]]; then
     echo "remote error: source directory does not exist: $remote_dir" >&2
@@ -380,8 +382,8 @@ if [[ -z "$pass" ]]; then
     exit 1
 fi
 
-command -v tar >/dev/null 2>&1 || { echo "remote error: tar is required" >&2; exit 1; }
-command -v gpg >/dev/null 2>&1 || { echo "remote error: gpg is required" >&2; exit 1; }
+command -v tar >/dev/null 2>&1 || { echo "remote error: tar is required (run './sshroud.sh setup' to install remote dependencies)" >&2; exit 1; }
+command -v gpg >/dev/null 2>&1 || { echo "remote error: gpg is required (run './sshroud.sh setup' to install remote dependencies)" >&2; exit 1; }
 
 # Resolve target path relative to $HOME when not absolute
 if [[ "$remote_dir" == /* ]]; then
@@ -459,7 +461,77 @@ REMOTE_EOF
         "bash -c ${q_script} _ ${q_dir} ${q_archive} ${FLAG_FORCE} ${FLAG_DELETE_ARCHIVE}"
 }
 
+cmd_setup() {
+    local remote_script q_script
+    local ssh_cmd=("$SSH_BIN")
+    if [[ -t 0 ]]; then
+        ssh_cmd+=(-t)
+    fi
+    ssh_cmd+=(-p "$PORT" "${SSH_OPTS[@]}" "$TARGET")
+
+    read -r -d '' remote_script <<'REMOTE_EOF' || true
+set -euo pipefail
+
+missing=()
+for cmd in tar gzip gpg; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        missing+=("$cmd")
+    fi
+done
+
+if [[ ${#missing[@]} -eq 0 ]]; then
+    echo "All remote dependencies are already installed (tar, gzip, gpg)."
+    exit 0
+fi
+
+echo "Missing remote dependencies: ${missing[*]}"
+
+SUDO=()
+if [[ "$(id -u)" -ne 0 ]]; then
+    if command -v sudo >/dev/null 2>&1; then
+        SUDO=(sudo)
+    elif command -v doas >/dev/null 2>&1; then
+        SUDO=(doas)
+    else
+        echo "remote error: root, sudo, or doas is required to install: ${missing[*]}" >&2
+        exit 1
+    fi
+fi
+
+if command -v apt-get >/dev/null 2>&1; then
+    "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get update
+    "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y gnupg tar gzip
+elif command -v dnf >/dev/null 2>&1; then
+    "${SUDO[@]}" dnf install -y gnupg2 tar gzip
+elif command -v yum >/dev/null 2>&1; then
+    "${SUDO[@]}" yum install -y gnupg2 tar gzip
+elif command -v apk >/dev/null 2>&1; then
+    "${SUDO[@]}" apk add --no-cache gnupg tar gzip
+elif command -v pacman >/dev/null 2>&1; then
+    "${SUDO[@]}" pacman -Sy --noconfirm gnupg tar gzip
+elif command -v zypper >/dev/null 2>&1; then
+    "${SUDO[@]}" zypper --non-interactive install gpg2 tar gzip
+else
+    echo "remote error: unsupported package manager; please install manually: gpg tar gzip" >&2
+    exit 1
+fi
+
+for cmd in tar gzip gpg; do
+    command -v "$cmd" >/dev/null 2>&1 || {
+        echo "remote error: '${cmd}' is still missing after installation" >&2
+        exit 1
+    }
+done
+
+echo "Remote setup complete."
+REMOTE_EOF
+
+    printf -v q_script '%q' "$remote_script"
+    "${ssh_cmd[@]}" "bash -c ${q_script}"
+}
+
 case "$COMMAND" in
+    setup)    cmd_setup ;;
     backup)   cmd_backup ;;
     download) cmd_download ;;
     upload)   cmd_upload ;;
