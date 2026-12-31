@@ -293,18 +293,40 @@ fi
 command -v tar >/dev/null 2>&1 || { echo "remote error: tar is required (run './sshroud.sh setup' to install remote dependencies)" >&2; exit 1; }
 command -v gpg >/dev/null 2>&1 || { echo "remote error: gpg is required (run './sshroud.sh setup' to install remote dependencies)" >&2; exit 1; }
 
+tmp_gnupghome="$(mktemp -d)"
+tmp_archive=""
+export GNUPGHOME="$tmp_gnupghome"
+sudo_mode="none"
 sudo_used_pass=0
+
+cleanup() {
+    gpgconf --kill gpg-agent >/dev/null 2>&1 || true
+    rm -rf -- "$tmp_gnupghome" ${tmp_archive:+"$tmp_archive"}
+    if [[ "$sudo_used_pass" == "1" ]]; then
+        sudo -k >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup EXIT
+
 sudo_auth() {
     [[ "$use_sudo" == "1" ]] || return 0
     command -v sudo >/dev/null 2>&1 || { echo "remote error: sudo is required for --sudo" >&2; exit 1; }
     if sudo -n true 2>/dev/null; then
+        sudo_mode="nopass"
         return 0
     fi
     if [[ -n "$sudo_pass" ]]; then
-        if ! printf '%s\n' "$sudo_pass" | sudo -S -p '' -v 2>/dev/null; then
+        local q_sp tmp_askpass
+        tmp_askpass="${tmp_gnupghome}/askpass.sh"
+        printf -v q_sp '%q' "$sudo_pass"
+        printf '#!/usr/bin/env bash\nprintf '\''%%s\\n'\'' %s\n' "$q_sp" > "$tmp_askpass"
+        chmod 700 "$tmp_askpass"
+        export SUDO_ASKPASS="$tmp_askpass"
+        if ! sudo -A -v >/dev/null 2>&1; then
             echo "remote error: sudo authentication failed" >&2
             exit 1
         fi
+        sudo_mode="askpass"
         sudo_used_pass=1
         return 0
     fi
@@ -313,11 +335,11 @@ sudo_auth() {
 }
 
 run_priv() {
-    if [[ "$use_sudo" == "1" ]]; then
-        sudo -n "$@"
-    else
-        "$@"
-    fi
+    case "$sudo_mode" in
+        nopass)  sudo -n "$@" ;;
+        askpass) sudo -A "$@" ;;
+        *)       "$@" ;;
+    esac
 }
 
 sudo_auth
@@ -356,18 +378,7 @@ if [[ -e "$archive_path" && "$force" != "1" ]]; then
     exit 1
 fi
 
-tmp_gnupghome="$(mktemp -d)"
 tmp_archive="${archive_path}.tmp.$$"
-export GNUPGHOME="$tmp_gnupghome"
-
-cleanup() {
-    gpgconf --kill gpg-agent >/dev/null 2>&1 || true
-    rm -rf -- "$tmp_gnupghome" "$tmp_archive"
-    if [[ "$sudo_used_pass" == "1" ]]; then
-        sudo -k >/dev/null 2>&1 || true
-    fi
-}
-trap cleanup EXIT
 
 echo "Archiving and encrypting ${abs_dir} -> ${archive_path} ..."
 run_priv tar -czf - -C "$parent_dir" -- "$base_name" | \
@@ -495,18 +506,47 @@ fi
 command -v tar >/dev/null 2>&1 || { echo "remote error: tar is required (run './sshroud.sh setup' to install remote dependencies)" >&2; exit 1; }
 command -v gpg >/dev/null 2>&1 || { echo "remote error: gpg is required (run './sshroud.sh setup' to install remote dependencies)" >&2; exit 1; }
 
+tmp_gnupghome="$(mktemp -d)"
+tmp_stage=""
+export GNUPGHOME="$tmp_gnupghome"
+sudo_mode="none"
 sudo_used_pass=0
+
+cleanup() {
+    gpgconf --kill gpg-agent >/dev/null 2>&1 || true
+    if [[ -n "$tmp_stage" ]]; then
+        if [[ "$use_sudo" == "1" ]]; then
+            run_priv rm -rf -- "$tmp_stage" >/dev/null 2>&1 || rm -rf -- "$tmp_stage"
+        else
+            rm -rf -- "$tmp_stage"
+        fi
+    fi
+    rm -rf -- "$tmp_gnupghome"
+    if [[ "$sudo_used_pass" == "1" ]]; then
+        sudo -k >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup EXIT
+
 sudo_auth() {
     [[ "$use_sudo" == "1" ]] || return 0
     command -v sudo >/dev/null 2>&1 || { echo "remote error: sudo is required for --sudo" >&2; exit 1; }
     if sudo -n true 2>/dev/null; then
+        sudo_mode="nopass"
         return 0
     fi
     if [[ -n "$sudo_pass" ]]; then
-        if ! printf '%s\n' "$sudo_pass" | sudo -S -p '' -v 2>/dev/null; then
+        local q_sp tmp_askpass
+        tmp_askpass="${tmp_gnupghome}/askpass.sh"
+        printf -v q_sp '%q' "$sudo_pass"
+        printf '#!/usr/bin/env bash\nprintf '\''%%s\\n'\'' %s\n' "$q_sp" > "$tmp_askpass"
+        chmod 700 "$tmp_askpass"
+        export SUDO_ASKPASS="$tmp_askpass"
+        if ! sudo -A -v >/dev/null 2>&1; then
             echo "remote error: sudo authentication failed" >&2
             exit 1
         fi
+        sudo_mode="askpass"
         sudo_used_pass=1
         return 0
     fi
@@ -515,11 +555,11 @@ sudo_auth() {
 }
 
 run_priv() {
-    if [[ "$use_sudo" == "1" ]]; then
-        sudo -n "$@"
-    else
-        "$@"
-    fi
+    case "$sudo_mode" in
+        nopass)  sudo -n "$@" ;;
+        askpass) sudo -A "$@" ;;
+        *)       "$@" ;;
+    esac
 }
 
 sudo_auth
@@ -558,23 +598,7 @@ fi
 
 run_priv mkdir -p -- "$parent_dir"
 
-tmp_gnupghome="$(mktemp -d)"
 tmp_stage="$(mktemp -d "${parent_dir}/.sshroud-restore.XXXXXX")"
-export GNUPGHOME="$tmp_gnupghome"
-
-cleanup() {
-    gpgconf --kill gpg-agent >/dev/null 2>&1 || true
-    rm -rf -- "$tmp_gnupghome"
-    if [[ "$use_sudo" == "1" ]]; then
-        sudo -n rm -rf -- "$tmp_stage" >/dev/null 2>&1 || rm -rf -- "$tmp_stage"
-    else
-        rm -rf -- "$tmp_stage"
-    fi
-    if [[ "$sudo_used_pass" == "1" ]]; then
-        sudo -k >/dev/null 2>&1 || true
-    fi
-}
-trap cleanup EXIT
 
 echo "Decrypting and extracting ${archive_path} into staging directory ..."
 gpg --batch --yes \

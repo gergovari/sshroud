@@ -229,23 +229,35 @@ grep -q "apt-get update" "$SETUP_LOG" || fail "apt-get update was not called"
 grep -q "apt-get install -y gnupg tar gzip" "$SETUP_LOG" || fail "apt-get install -y gnupg tar gzip was not called"
 pass "setup installs missing gpg via apt-get"
 
-echo "=== 14. Test --sudo backup and restore ==="
+echo "=== 14. Test --sudo backup and restore (SUDO_ASKPASS / sudo -A) ==="
 SUDO_LOG="${TMP_ROOT}/sudo_calls.log"
 : > "$SUDO_LOG"
 cat > "${MOCK_BIN}/sudo" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ "\${1:-}" == "-n" ]]; then
-    shift
-    if [[ "\${1:-}" == "true" ]]; then
+case "\${1:-}" in
+    -n)
+        # Simulate sudo requiring a password (no cached timestamp across subshells)
+        exit 1
+        ;;
+    -A)
+        shift
+        [[ -n "\${SUDO_ASKPASS:-}" && -x "\$SUDO_ASKPASS" ]] || { echo "sudo: no askpass program" >&2; exit 1; }
+        got_pass="\$("\$SUDO_ASKPASS")"
+        [[ "\$got_pass" == "test-sudo-p@ss'!" ]] || { echo "sudo: wrong password" >&2; exit 1; }
+        if [[ "\${1:-}" == "-v" ]]; then
+            exit 0
+        fi
+        printf 'sudo -A %s\n' "\$*" >> "${SUDO_LOG}"
+        exec "\$@"
+        ;;
+    -k)
         exit 0
-    fi
-    printf 'sudo %s\n' "\$*" >> "${SUDO_LOG}"
-    exec "\$@"
-elif [[ "\${1:-}" == "-k" ]]; then
-    exit 0
-fi
-exec "\$@"
+        ;;
+    *)
+        exec "\$@"
+        ;;
+esac
 EOF
 chmod +x "${MOCK_BIN}/sudo"
 
@@ -260,16 +272,16 @@ EOF
 . "$SSHROUD_ENV_SH" "$SUDO_CONF"
 assert_eq "$SSHROUD_SUDO" "1" "SSHROUD_SUDO loaded"
 
-"$SSHROUD_SH" backup --sudo
+SSHROUD_SUDO_PASSWORD="test-sudo-p@ss'!" "$SSHROUD_SH" backup --sudo
 [[ -f "${REMOTE_HOME}/docker.tar.gz.gpg" ]] || fail "sudo backup archive missing"
 [[ ! -e "${REMOTE_HOME}/docker" ]] || fail "sudo backup did not delete source"
-grep -q "sudo tar -czf -" "$SUDO_LOG" || fail "sudo was not used for tar on backup"
-grep -q "sudo rm -rf --" "$SUDO_LOG" || fail "sudo was not used for rm -rf on backup"
+grep -q "sudo -A tar -czf -" "$SUDO_LOG" || fail "sudo -A was not used for tar on backup"
+grep -q "sudo -A rm -rf --" "$SUDO_LOG" || fail "sudo -A was not used for rm -rf on backup"
 
-"$SSHROUD_SH" restore --sudo
+SSHROUD_SUDO_PASSWORD="test-sudo-p@ss'!" "$SSHROUD_SH" restore --sudo
 [[ -d "${REMOTE_HOME}/docker" ]] || fail "sudo restore dir missing"
-grep -q "sudo tar -xzpf -" "$SUDO_LOG" || fail "sudo was not used for tar on restore"
-grep -q "sudo mv --" "$SUDO_LOG" || fail "sudo was not used for mv on restore"
-pass "--sudo backup and restore invoked sudo and kept archive accessible"
+grep -q "sudo -A tar -xzpf -" "$SUDO_LOG" || fail "sudo -A was not used for tar on restore"
+grep -q "sudo -A mv --" "$SUDO_LOG" || fail "sudo -A was not used for mv on restore"
+pass "--sudo backup and restore worked via SUDO_ASKPASS (sudo -A)"
 
 echo "ALL TESTS PASSED"
