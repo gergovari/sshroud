@@ -1,0 +1,30 @@
+# Copy this file to sshroud.conf and edit for your server.
+# Load into your shell with:
+#   . ./sshroud-env.sh
+#
+# Format: KEY=VALUE (blank lines and # comments are ignored).
+# Values may be wrapped in matching single or double quotes.
+# Note: this file is parsed safely (never sourced as shell code).
+
+# SSH target (<user>@<domain> or an SSH config host alias)
+SSHROUD_SSH_TARGET=user@example.com
+
+# Optional alternative to SSHROUD_SSH_TARGET:
+# SSHROUD_SSH_USER=user
+# SSHROUD_SSH_HOST=example.com
+
+# SSH port (default: 22)
+SSHROUD_SSH_PORT=22
+
+# Optional remote folder to back up.
+# Defaults to /home/<ssh user>/docker when target is <user>@<domain>,
+# or "docker" (relative to remote $HOME) for a bare SSH host alias.
+# SSHROUD_REMOTE_DIR=/home/user/docker
+
+# Encrypted archive filename stored alongside SSHROUD_REMOTE_DIR
+# (e.g. /home/<ssh user>/docker.tar.gz.gpg) and downloaded to laptop $PWD.
+SSHROUD_ARCHIVE_NAME=docker.tar.gz.gpg
+
+# Optional extra options passed to ssh and scp (space-separated).
+# Example: SSHROUD_SSH_OPTS="-i ~/.ssh/id_ed25519"
+# SSHROUD_SSH_OPTS=

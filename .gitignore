@@ -1,0 +1,7 @@
+# Local configuration (may contain hostnames/users/key paths)
+sshroud.conf
+
+# Encrypted backup archives and temporary transfer files
+*.tar.gz.gpg
+*.tmp
+*.tmp.*
